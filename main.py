@@ -1,5 +1,9 @@
 import argparse
+import functools
+import json
 import math
+from datetime import datetime
+from pathlib import Path
 
 import pygame
 
@@ -18,6 +22,8 @@ NAME = {"black": "Red", "white": "Blue"}
 def parse_args():
     parser = argparse.ArgumentParser(description="Hex grid stone game")
     parser.add_argument("--size", type=int, default=9, help="cells per board side")
+    parser.add_argument("--dev", action="store_true", help="enable move history browsing")
+    parser.add_argument("--load", type=Path, help="load a saved game (JSON); overrides --size")
     args = parser.parse_args()
     if args.size < 1:
         parser.error("--size must be >= 1")
@@ -118,16 +124,55 @@ def under_link(cell, links):
     )
 
 
-def territory(cells, n):
-    """Return {cell: color} for cells enclosed by one color."""
+NEAR = [(dq, dr) for dq in range(-2, 3) for dr in range(-2, 3) if abs(dq + dr) <= 2]
+
+
+@functools.cache
+def single_link_geometry(a, b):
+    """Cells under link a-b and neighbour steps it blocks (pure geometry)."""
+    under, blocked = set(), set()
+    pa, pb = unit(a), unit(b)
+    near = {(e[0] + dq, e[1] + dr) for e in (a, b) for dq, dr in NEAR}
+    for c in near:
+        pc = unit(c)
+        if c not in (a, b) and point_seg_dist(pc, pa, pb) < STONE_FRAC:
+            under.add(c)
+        for dq, dr in DIRS:
+            nb = (c[0] + dq, c[1] + dr)
+            if nb in near and segments_cross(pc, unit(nb), pa, pb):
+                blocked.add((c, nb))
+    return frozenset(under), frozenset(blocked)
+
+
+def link_geometry(links):
+    """Return (cells under a link, set of blocked neighbour steps).
+
+    A link spans at most 2 hexes, so only cells within hex distance 2 of
+    its endpoints can be under it or have a neighbour edge crossing it.
+    """
+    under, blocked = set(), set()
+    for a, b in links:
+        u, bl = single_link_geometry(a, b)
+        under |= u
+        blocked |= bl
+    return under, blocked
+
+
+def territory(cells, n, colors=("black", "white"), allow_enemy=False, protected=()):
+    """Return {cell: color} for cells enclosed by one color.
+
+    With allow_enemy=True, regions containing enemy stones still count
+    (used to find enemy stones that a move has enclosed). Regions that
+    contain any `protected` cell (enemy territory) never count.
+    """
     owner = {}
     edge = {c for c in cells if hex_dist(c, (0, 0)) == n - 1}
-    for color in ("black", "white"):
+    for color in colors:
         links = all_links(cells, color)
-        segs = [(unit(a), unit(b)) for a, b in links]
+        under, blocked = link_geometry(links)
         open_cells = {
             c for c, s in cells.items()
-            if s != color and not under_link(c, links)
+            if s != color and c not in under
         }
         seen, regions = set(), []
         for start in open_cells:
@@ -138,13 +183,9 @@ def territory(cells, n):
             while stack:
                 cur = stack.pop()
                 region.append(cur)
-                pc = unit(cur)
                 for dq, dr in DIRS:
                     nb = (cur[0] + dq, cur[1] + dr)
-                    if nb in seen or nb not in open_cells:
-                        continue
-                    pn = unit(nb)
-                    if any(segments_cross(pc, pn, a, b) for a, b in segs):
+                    if nb in seen or nb not in open_cells or (cur, nb) in blocked:
                         continue
                     seen.add(nb)
                     stack.append(nb)
@@ -153,15 +194,17 @@ def territory(cells, n):
         edge_counts = [sum(c in edge for c in reg) for reg in regions]
         max_edge = max(edge_counts, default=0)
         for reg, ec in zip(regions, edge_counts):
-            if any(cells[c] is not None for c in reg):
+            if not allow_enemy and any(cells[c] is not None for c in reg):
                 continue  # contains enemy stones
+            if any(c in protected for c in reg):
+                continue  # contains enemy territory
             if ec > 0 and ec == max_edge:
                 continue  # outside (or tie) side
             for c in reg:
                 owner[c] = None if c in owner else color
         # Empty cells under own lines: territory if every open neighbour is.
         for c, s in cells.items():
-            if s is None and c not in open_cells and under_link(c, links):
+            if s is None and c not in open_cells and c in under:
                 nbs = [(c[0] + dq, c[1] + dr) for dq, dr in DIRS]
                 if all(nb not in open_cells or owner.get(nb) == color for nb in nbs):
                     owner[c] = None if c in owner else color
@@ -180,25 +223,51 @@ def edge_sides(cells, owner):
     return result
 
 
-def play(cells, cell, color, owner):
-    """Try to place a stone. Returns True if the move was made."""
-    if cells[cell] is not None or owner.get(cell) == other(color):
+def board_key(cells):
+    return frozenset((c, s) for c, s in cells.items() if s)
+
+
+def play(cells, cell, color, owner, seen=()):
+    """Try to place a stone. Returns True if the move was made.
+
+    `seen` holds board_key()s of earlier positions; recreating one is illegal.
+    """
+    if cells[cell] is not None:
         return False
-    cells[cell] = color
     enemy = other(color)
+    n = max(hex_dist(c, (0, 0)) for c in cells) + 1
+    cells[cell] = color
     captured = set()
-    enemy_links = all_links(cells, enemy)
     for a, b in stone_links(cells, cell):
         pa, pb = unit(a), unit(b)
         for c, s in cells.items():
             if s == enemy and point_seg_dist(unit(c), pa, pb) < STONE_FRAC:
                 captured.add(c)
-        for ea, eb in enemy_links:
-            if segments_cross(pa, pb, unit(ea), unit(eb)):
-                captured.update((ea, eb))
     for c in captured:
         cells[c] = None
-    if under_link(cell, all_links(cells, enemy)):
+    # Enemy territory left after line hits (ignoring our new stone) is
+    # protected: a wall around it does not capture it.
+    cells[cell] = None
+    enemy_terr = territory(cells, n, colors=(enemy,))
+    cells[cell] = color
+    # Enemy stones now enclosed by our walls are captured.
+    enclosed = territory(cells, n, colors=(color,), allow_enemy=True,
+                         protected=enemy_terr)
+    for c, col in enclosed.items():
+        if cells[c] == enemy:
+            captured.add(c)
+            cells[c] = None
+    if captured:
+        cells[cell] = None
+        enemy_terr = territory(cells, n, colors=(enemy,))
+        cells[cell] = color
+    illegal = (
+        (owner.get(cell) == enemy and not captured)
+        or cell in enemy_terr
+        or under_link(cell, all_links(cells, enemy))
+        or board_key(cells) in seen
+    )
+    if illegal:
         for c in captured:
             cells[c] = enemy
         cells[cell] = None
@@ -206,8 +275,74 @@ def play(cells, cell, color, owner):
     return True
 
 
+def update_territory(cells, n, prev_owner, mover):
+    """Recompute territory after `mover` played.
+
+    The mover's own move never shrinks its territory (e.g. by shifting which
+    side of a board-edge split counts as 'outside'); only enemy captures can.
+    """
+    owner = territory(cells, n)
+    for c, col in prev_owner.items():
+        if col == mover and cells[c] is None and c not in owner:
+            owner[c] = mover
+    return owner
+
+
+def legal_moves(cells, color, owner, seen=()):
+    """Empty cells where `color` may legally play."""
+    result = set()
+    for c, s in cells.items():
+        if s is None and play(dict(cells), c, color, owner, seen):
+            result.add(c)
+    return result
+
+
+def save_game(n, history, pos):
+    """Write board size, full history and current position to saves/*.json."""
+    folder = Path("saves")
+    folder.mkdir(exist_ok=True)
+    path = folder / f"game-{datetime.now():%Y%m%d-%H%M%S}.json"
+    data = {
+        "size": n,
+        "pos": pos,
+        "history": [
+            {
+                "turn": turn,
+                "passes": passes,
+                "stones": [[q, r, s] for (q, r), s in snap.items() if s],
+            }
+            for snap, turn, _, _, passes in history
+        ],
+    }
+    path.write_text(json.dumps(data, indent=1))
+    return path
+
+
+def load_game(path):
+    """Return (size, history, pos); territory is recomputed from stones."""
+    data = json.loads(Path(path).read_text())
+    n = int(data["size"])
+    history = []
+    owner = {}
+    for entry in data["history"]:
+        cells = make_cells(n)
+        for q, r, s in entry["stones"]:
+            if (q, r) in cells and s in LINE_COLOR:
+                cells[(q, r)] = s
+        passes = int(entry.get("passes", 0))
+        if not (history and passes):  # a pass leaves territory unchanged
+            owner = update_territory(cells, n, owner, other(entry["turn"]))
+        history.append((cells, entry["turn"], owner, edge_sides(cells, owner), passes))
+    pos = max(0, min(len(history) - 1, int(data.get("pos", len(history) - 1))))
+    return n, history, pos
+
+
 def main():
-    n = parse_args().size
+    args = parse_args()
+    n, dev = args.size, args.dev
+    loaded = load_game(args.load) if args.load else None
+    if loaded:
+        n = loaded[0]
     cells = make_cells(n)
     # Board spans (2n-1) hexes across: width = sqrt3*R*(2n-1), height = R*(3n-1)
     usable = WINDOW - 2 * MARGIN
@@ -222,20 +357,73 @@ def main():
     current = "black"
     owner = {}
     sides = []
+    passes = 0
+    history = [(dict(cells), current, owner, sides, passes)]
+    pos = 0
+    prev_btn = pygame.Rect(WINDOW + 20, 290, 70, 50)
+    next_btn = pygame.Rect(WINDOW + 110, 290, 70, 50)
+    pass_btn = pygame.Rect(WINDOW + 20, 370, 160, 50)
+    legal_btn = pygame.Rect(WINDOW + 20, 440, 160, 50)
+    show_legal = False
+    legal_cache = None  # (pos, set of cells)
+    status = ""
     running = True
+
+    def show(i):
+        nonlocal pos, cells, current, owner, sides, passes
+        pos = max(0, min(len(history) - 1, i))
+        snap_cells, current, owner, sides, passes = history[pos]
+        cells = dict(snap_cells)
+
+    def record():
+        nonlocal pos
+        del history[pos + 1:]  # playing from the past drops the future
+        history.append((dict(cells), current, owner, sides, passes))
+        pos += 1
+
+    def seen_boards():
+        """Board positions up to the current one (positional superko)."""
+        return {board_key(h[0]) for h in history[:pos + 1]}
+
+    if loaded:
+        history = loaded[1]
+        show(loaded[2])
 
     while running:
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
                 running = False
+            elif (event.type == pygame.KEYDOWN and event.key == pygame.K_s
+                  and event.mod & pygame.KMOD_CTRL):
+                status = f"Saved {save_game(n, history, pos).name}"
+                print(status)
             elif event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
                 running = False
-            elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+            elif dev and event.type == pygame.KEYDOWN and event.key == pygame.K_LEFT:
+                show(pos - 1)
+            elif dev and event.type == pygame.KEYDOWN and event.key == pygame.K_RIGHT:
+                show(pos + 1)
+            elif dev and event.type == pygame.MOUSEBUTTONDOWN and prev_btn.collidepoint(event.pos):
+                show(pos - 1)
+            elif dev and event.type == pygame.MOUSEBUTTONDOWN and next_btn.collidepoint(event.pos):
+                show(pos + 1)
+            elif (event.type == pygame.MOUSEBUTTONDOWN and event.button == 1
+                  and legal_btn.collidepoint(event.pos)):
+                show_legal = not show_legal
+            elif (event.type == pygame.MOUSEBUTTONDOWN and event.button == 1
+                  and pass_btn.collidepoint(event.pos)):
+                if passes < 2:
+                    passes += 1
+                    current = other(current)
+                    record()
+            elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1 and passes < 2:
                 cell = pixel_to_hex(*event.pos, radius, center)
-                if cell in cells and play(cells, cell, current, owner):
-                    owner = territory(cells, n)
+                if cell in cells and play(cells, cell, current, owner, seen_boards()):
+                    owner = update_territory(cells, n, owner, current)
                     sides = edge_sides(cells, owner)
                     current = other(current)
+                    passes = 0
+                    record()
 
         screen.fill("white")
         stone_r = radius * STONE_FRAC
@@ -255,15 +443,47 @@ def main():
             if stone:
                 pygame.draw.circle(screen, stone, pix[c], stone_r)
                 pygame.draw.circle(screen, LINE_COLOR[stone], pix[c], stone_r, 3)
+        if show_legal and passes < 2:
+            if legal_cache is None or legal_cache[0] != (pos, len(history)):
+                legal_cache = ((pos, len(history)), legal_moves(cells, current, owner, seen_boards()))
+            for c in legal_cache[1]:
+                pygame.draw.circle(screen, LINE_COLOR[current], pix[c], radius * 0.2)
 
         counts = {col: sum(1 for v in owner.values() if v == col) for col in LINE_COLOR}
+        if passes >= 2:
+            if counts["black"] == counts["white"]:
+                result, result_col = "Draw", "black"
+            else:
+                win = max(counts, key=counts.get)
+                result, result_col = f"{NAME[win]} wins", LINE_COLOR[win]
+            turn_line = ("Game over", "black")
+        else:
+            turn_line = (f"Turn: {NAME[current]}", LINE_COLOR[current])
         lines = [
             (f"Red: {counts['black']}", LINE_COLOR["black"]),
             (f"Blue: {counts['white']}", LINE_COLOR["white"]),
-            (f"Turn: {NAME[current]}", LINE_COLOR[current]),
+            turn_line,
         ]
+        if passes >= 2:
+            lines.append((result, result_col))
+        elif passes == 1:
+            lines.append(("Passed", "black"))
         for i, (text, col) in enumerate(lines):
             screen.blit(font.render(text, True, col), (WINDOW + 20, 40 + i * 50))
+        buttons = [(pass_btn, "Pass"), (legal_btn, "Legal: on" if show_legal else "Legal: off")]
+        for rect, label in buttons:
+            pygame.draw.rect(screen, "black", rect, 2)
+            img = font.render(label, True, "black")
+            screen.blit(img, img.get_rect(center=rect.center))
+        if dev:
+            screen.blit(font.render(f"Move {pos}/{len(history) - 1}", True, "black"), (WINDOW + 20, 245))
+            for rect, label in ((prev_btn, "<"), (next_btn, ">")):
+                pygame.draw.rect(screen, "black", rect, 2)
+                img = font.render(label, True, "black")
+                screen.blit(img, img.get_rect(center=rect.center))
+        if status:
+            small = pygame.font.SysFont(None, 22)
+            screen.blit(small.render(status, True, "black"), (WINDOW + 10, WINDOW - 40))
         pygame.display.flip()
         clock.tick(60)
 
